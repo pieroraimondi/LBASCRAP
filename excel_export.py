@@ -62,19 +62,45 @@ def sheet_xml(headers, rows):
 
 
 def make_xlsx(day, games):
-    stat_headers = ['Stato', 'Data e ora'] + FIELDS
-    stats = []
-    match_headers = ['Giornata', 'GameID', 'Partita', 'Stato', 'Data e ora', 'Risultato',
+    """Esportazione originale della singola giornata (formato V7 invariato)."""
+    return _make_workbook([(int(day), games)], cumulative=False)
+
+
+def make_xlsx_range(days_and_games):
+    """Un unico XLSX con le giornate 1..N, in ordine cronologico.
+
+    days_and_games: sequenza di coppie (numero_giornata, partite_complete).
+    La giornata viene assegnata da questa sequenza e non dal feed esterno.
+    """
+    return _make_workbook(days_and_games, cumulative=True)
+
+
+def _make_workbook(days_and_games, cumulative):
+    # In V7 il campo Giornata esiste gia' nei dati dei giocatori, ma puo'
+    # arrivare come testo dai feed. In quello cumulativo lo sostituiamo con
+    # un unico campo GIORNATA numerico, certo e confrontabile tra campionati.
+    stat_headers = (['GIORNATA', 'Stato', 'Data e ora'] +
+                    [key for key in FIELDS if key != 'Giornata']) if cumulative else ['Stato', 'Data e ora'] + FIELDS
+    match_headers = ['GIORNATA' if cumulative else 'Giornata', 'GameID', 'Partita', 'Stato', 'Data e ora', 'Risultato',
                      '1°Q', '2°Q', '3°Q', '4°Q', 'OT', 'Giocatori']
+    stats = []
     matches = []
-    for g in games:
-        partials = {p['name']: f"{p['home']} - {p['away']}" for p in g.get('periods', [])}
-        matches.append([day, g['id'], g['home'] + ' - ' + g['away'], g['status'],
-                        excel_datetime(g['datetime']), g['score']] +
-                       [partials.get(name, '') for name in ('1°Q', '2°Q', '3°Q', '4°Q', 'OT')] +
-                       [len(g['players'])])
-        for p in g['players']:
-            stats.append([g['status'], excel_datetime(g['datetime'])] + [excel_datetime(p.get(key)) if key == 'Data' else p.get(key, '') for key in FIELDS])
+    for day, games in days_and_games:
+        day = int(day)
+        for g in games:
+            partials = {p['name']: f"{p['home']} - {p['away']}" for p in g.get('periods', [])}
+            matches.append([day, g['id'], g['home'] + ' - ' + g['away'], g['status'],
+                            excel_datetime(g['datetime']), g['score']] +
+                           [partials.get(name, '') for name in ('1°Q', '2°Q', '3°Q', '4°Q', 'OT')] +
+                           [len(g['players'])])
+            for p in g['players']:
+                if cumulative:
+                    stats.append([day, g['status'], excel_datetime(g['datetime'])] +
+                                 [excel_datetime(p.get(key)) if key == 'Data' else p.get(key, '')
+                                  for key in FIELDS if key != 'Giornata'])
+                else:
+                    stats.append([g['status'], excel_datetime(g['datetime'])] +
+                                 [excel_datetime(p.get(key)) if key == 'Data' else p.get(key, '') for key in FIELDS])
     content_types = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'''
     styles = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy hh:mm"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Aptos"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Aptos"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFB41F2B"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="1" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'''
     buf = BytesIO()

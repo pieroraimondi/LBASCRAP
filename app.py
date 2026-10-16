@@ -4,6 +4,8 @@ import os
 import re
 import threading
 import time
+import traceback
+from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,10 +13,10 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from a2_tabellini import date_iso, read_boxscore
-from excel_export import make_xlsx
+from excel_export import make_xlsx, make_xlsx_range
 from lba_tabellini import fetch_game
-from euroleague_tabellini import games_for_round, game_from_schedule
-from eurocup_tabellini import games_for_round as eurocup_games_for_round, game_from_schedule as eurocup_game_from_schedule
+from euroleague_tabellini import games_for_round, game_from_schedule, schedule as euro_schedule, _round as euro_round
+from eurocup_tabellini import games_for_round as eurocup_games_for_round, game_from_schedule as eurocup_game_from_schedule, schedule as eurocup_schedule, _round as eurocup_round
 
 ROOT = Path(__file__).parent
 HTML = (ROOT / 'index.html').read_bytes()
@@ -22,6 +24,12 @@ CALENDAR = json.loads((ROOT / 'calendar.json').read_text())
 A2_CALENDAR = json.loads((ROOT / 'a2_calendar.json').read_text())
 CACHE = {}
 LOCK = threading.Lock()
+# Un solo export cumulativo attivo alla volta evita troppe richieste ai feed.
+EXPORT_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+EXPORT_JOBS = {}
+EXPORT_LOCK = threading.Lock()
+JOB_TTL_SECONDS = 30 * 60
+LEAGUE_NAMES = {'lba': 'LBA', 'a2': 'LNP_A2', 'euro': 'EUROLEAGUE', 'eurocup': 'EUROCUP'}
 
 
 def match_status(match):
@@ -226,6 +234,122 @@ def get_single_game(league, day, game_id):
     raise ValueError('Campionato non valido.')
 
 
+
+def valid_day(league, day):
+    if league not in LEAGUE_NAMES or not re.fullmatch(r'\d{1,2}', str(day)):
+        return False
+    number = int(day)
+    if league == 'lba':
+        return str(number) in CALENDAR
+    if league == 'a2':
+        return str(number) in A2_CALENDAR
+    return 1 <= number <= (38 if league == 'euro' else 18)
+
+
+def export_is_played(game):
+    return (game['status'] in ('IN CORSO', 'TERMINATA') and
+            str(game.get('score', '0 - 0')).replace(' ', '') != '0-0')
+
+
+def export_day_games(league, day, schedule_rows=None):
+    """Recupera le partite e i tabellini UNA VOLTA per turno.
+
+    Nei feed EuroLeague/EuroCup il calendario e' condiviso tra tutti i turni,
+    senza richieste ripetute per singola partita; i boxscore Euro restano
+    sequenziali per rispettare la limitazione del feed.
+    """
+    day_str = str(day)
+    if league == 'lba':
+        overview = get_lba_day(day_str)['games']
+
+        def load(game):
+            result = dict(game)  # Non alterare la cache della vista giornata.
+            if export_is_played(result):
+                result['players'] = fetch_game(str(result['id']))['players']
+            return result
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            games = list(pool.map(load, overview))
+    elif league == 'a2':
+        rows = a2_schedule(day_str)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            games = list(pool.map(lambda row: a2_game(row, day_str, with_players=True), rows))
+    elif league in ('euro', 'eurocup'):
+        extractor = euro_round if league == 'euro' else eurocup_round
+        reader = game_from_schedule if league == 'euro' else eurocup_game_from_schedule
+        rows = [row for row in schedule_rows if extractor(row) == day]
+        rows.sort(key=lambda row: int(row.get('gameCode') or 0))
+        if not rows:
+            raise ValueError(f'Nessuna partita trovata per la giornata {day}.')
+        games = []
+        for row in rows:
+            # Il feed puo' avere 0-0 anche quando segnala LIVE.
+            preview = reader(row, day_str, with_players=False)
+            games.append(reader(row, day_str, with_players=True) if export_is_played(preview) else preview)
+    else:
+        raise ValueError('Campionato non valido.')
+
+    for game in games:
+        if game.get('error') or game['status'] in ('DATI NON DISPONIBILI', 'STATO NON NOTO'):
+            raise RuntimeError(f'Giornata {day}, partita {game["id"]}: '
+                               f'{game.get("error") or "stato non disponibile"}')
+        if export_is_played(game) and game['status'] == 'TERMINATA' and not game.get('players'):
+            raise RuntimeError(f'Giornata {day}, partita {game["id"]}: tabellino vuoto o non disponibile.')
+    return games
+
+
+def cleanup_export_jobs():
+    now = time.monotonic()
+    with EXPORT_LOCK:
+        for job_id, job in list(EXPORT_JOBS.items()):
+            if job['state'] in ('done', 'error') and now - job['finished_at'] > JOB_TTL_SECONDS:
+                del EXPORT_JOBS[job_id]
+
+
+def run_export_range(job_id):
+    with EXPORT_LOCK:
+        job = EXPORT_JOBS[job_id]
+        league, last_day = job['league'], job['last_day']
+        job.update(state='working', current_day=1)
+    try:
+        # EuroLeague / EuroCup: una sola lettura del calendario per l'intero range.
+        schedule_rows = (euro_schedule() if league == 'euro' else
+                         eurocup_schedule() if league == 'eurocup' else None)
+        all_days = []
+        for day in range(1, last_day + 1):
+            with EXPORT_LOCK:
+                job['current_day'] = day
+            games = export_day_games(league, day, schedule_rows)
+            all_days.append((day, games))
+            with EXPORT_LOCK:
+                job['completed_days'] = day
+                job['total_games'] += len(games)
+                job['total_players'] += sum(len(g.get('players', [])) for g in games)
+        data = make_xlsx_range(all_days)
+        with EXPORT_LOCK:
+            job.update(state='done', content=data, finished_at=time.monotonic())
+    except Exception as exc:
+        traceback.print_exc()
+        with EXPORT_LOCK:
+            job.update(state='error', error=str(exc), finished_at=time.monotonic())
+
+
+def start_export_range(league, last_day):
+    cleanup_export_jobs()
+    with EXPORT_LOCK:
+        pending = sum(job['state'] in ('queued', 'working') for job in EXPORT_JOBS.values())
+        if pending >= 5:
+            raise RuntimeError('Troppi export in corso. Riprova tra poco.')
+        job_id = uuid4().hex
+        EXPORT_JOBS[job_id] = {
+            'id': job_id, 'state': 'queued', 'league': league, 'last_day': last_day,
+            'current_day': 0, 'completed_days': 0, 'total_games': 0,
+            'total_players': 0, 'error': '', 'content': None, 'finished_at': None,
+        }
+    EXPORT_EXECUTOR.submit(run_export_range, job_id)
+    return job_id
+
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self, status, body, content_type, attachment=None):
         self.send_response(status)
@@ -249,6 +373,42 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_response(200, {'ok': True})
         if url.path == '/api/calendar':
             return self.json_response(200, CALENDAR)
+        if url.path in ('/api/excel-range/start', '/api/excel-range/status', '/api/excel-range/file'):
+            params = parse_qs(url.query)
+            if url.path == '/api/excel-range/start':
+                day = params.get('day', [''])[0]
+                league = params.get('league', [''])[0]
+                if not valid_day(league, day):
+                    return self.json_response(400, {'error': 'Campionato o giornata non validi.'})
+                try:
+                    job_id = start_export_range(league, int(day))
+                except Exception as exc:
+                    return self.json_response(429, {'error': str(exc)})
+                return self.json_response(202, {'id': job_id, 'state': 'queued'})
+            job_id = params.get('id', [''])[0]
+            if not re.fullmatch(r'[0-9a-f]{32}', job_id):
+                return self.json_response(400, {'error': 'Identificativo export non valido.'})
+            cleanup_export_jobs()
+            with EXPORT_LOCK:
+                job = EXPORT_JOBS.get(job_id)
+                if not job:
+                    return self.json_response(404, {'error': 'Export non trovato o scaduto. Riavvia lo scarico.'})
+                state = job['state']
+                if url.path.endswith('/status'):
+                    fields = ('state', 'league', 'last_day', 'current_day', 'completed_days',
+                              'total_games', 'total_players', 'error')
+                    snapshot = {key: job[key] for key in fields}
+                elif state == 'done':
+                    content = job['content']
+                    name = f'{LEAGUE_NAMES[job["league"]]}_2026-27_giornate_01-{job["last_day"]:02d}.xlsx'
+                else:
+                    error = job['error'] if state == 'error' else 'Excel ancora in preparazione.'
+            if url.path.endswith('/status'):
+                return self.json_response(200, snapshot)
+            if state != 'done':
+                return self.json_response(409, {'error': error})
+            return self.respond(200, content,
+                                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', name)
         if url.path == '/api/game':
             params = parse_qs(url.query)
             day = params.get('day', [''])[0]; league = params.get('league', [''])[0]; game_id = params.get('id', [''])[0]
@@ -262,9 +422,7 @@ class Handler(BaseHTTPRequestHandler):
             params = parse_qs(url.query)
             day = params.get('day', [''])[0]
             league = params.get('league', ['lba'])[0]
-            if league not in ('lba', 'a2', 'euro', 'eurocup') or not re.fullmatch(r'\d{1,2}', day):
-                return self.json_response(400, {'error': 'Giornata non valida.'})
-            if league == 'lba' and day not in CALENDAR or league == 'a2' and day not in A2_CALENDAR or league == 'euro' and not (1 <= int(day) <= 38) or league == 'eurocup' and not (1 <= int(day) <= 18):
+            if not valid_day(league, day):
                 return self.json_response(400, {'error': 'Giornata non valida.'})
             if url.path == '/api/scores':
                 try:
