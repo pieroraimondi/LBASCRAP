@@ -355,6 +355,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self.send_header('Cache-Control', 'no-store')
+        # Fantabasket-PCF: lettura dei tabellini pubblici dal dominio Firebase.
+        origin = self.headers.get('Origin', '')
+        if origin in ('https://fantabasket-pcf.web.app', 'https://fantabasket-pcf.firebaseapp.com'):
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
+
         self.send_header('X-Content-Type-Options', 'nosniff')
         if attachment:
             self.send_header('Content-Disposition', f'attachment; filename="{attachment}"')
